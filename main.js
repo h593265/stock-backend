@@ -8,11 +8,89 @@ const port = 3000
 // Middleware
 app.use(cors())
 app.use(express.json())
-const yahooFinance = new YahooFinance();
+const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
+
+const DEFAULT_FALLBACK_SYMBOLS = ['AAPL', 'GOOGL', 'MSFT', 'TSLA', 'AMZN', 'NVDA', 'META', 'BRK-B', 'JPM', 'V'];
+const stockListCache = new Map();
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+function isRateLimitError(err) {
+  const message = String(err?.message || '').toLowerCase();
+  return message.includes('failed to get crumb') || message.includes('429') || message.includes('too many requests');
+}
+
+async function withYahooRetry(operation, retries = 3, initialDelayMs = 500) {
+  let lastError;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      const shouldRetry = isRateLimitError(err) && attempt < retries;
+      if (!shouldRetry) {
+        throw err;
+      }
+
+      const delay = initialDelayMs * Math.pow(2, attempt);
+      await sleep(delay);
+    }
+  }
+
+  throw lastError;
+}
+
+async function fetchQuotesInBatches(symbols, batchSize = 4, delayBetweenBatchesMs = 300) {
+  const stocks = [];
+
+  for (let i = 0; i < symbols.length; i += batchSize) {
+    const batch = symbols.slice(i, i + batchSize);
+
+    const batchQuotes = await Promise.all(
+      batch.map(async (symbol) => {
+        try {
+          const quote = await withYahooRetry(() => yahooFinance.quote(symbol), 2, 600);
+          return {
+            symbol: quote.symbol,
+            name: quote.shortName || quote.longName || quote.symbol,
+            price: quote.regularMarketPrice || 0,
+            change: quote.regularMarketChange || 0,
+            changePercent: quote.regularMarketChangePercent || 0,
+            volume: quote.regularMarketVolume || 0
+          };
+        } catch (err) {
+          console.error(`Error fetching ${symbol}: ${err.message}`);
+          return null;
+        }
+      })
+    );
+
+    stocks.push(...batchQuotes.filter(Boolean));
+
+    if (i + batchSize < symbols.length) {
+      await sleep(delayBetweenBatchesMs);
+    }
+  }
+
+  return stocks;
+}
+
+function toFallbackStocks(symbols) {
+  return symbols.map((symbol) => ({
+    symbol,
+    name: symbol,
+    price: 0,
+    change: 0,
+    changePercent: 0,
+    volume: 0
+  }));
+}
 
 // Stock data routes - Light data for lists
 app.get('/api/stocks', async (req, res) => {
   const { category, asset } = req.query
+  const cacheKey = `${category || 'default'}:${asset || 'default'}`;
   
   try {
     let symbols = [];
@@ -20,50 +98,50 @@ app.get('/api/stocks', async (req, res) => {
     // Handle trending stocks
     if (category === 'trending') {
       try {
-        const trending = await yahooFinance.trendingSymbols('US');
+        const trending = await withYahooRetry(() => yahooFinance.trendingSymbols('US'));
         symbols = trending.quotes.slice(0, 20).map(q => q.symbol);
       } catch (err) {
-        console.error('Error fetching trending:', err);
-        symbols = ['AAPL', 'GOOGL', 'MSFT', 'TSLA', 'AMZN', 'NVDA', 'META', 'BRK-B', 'JPM', 'V'];
+        console.error(`Error fetching trending: ${err.message}`);
+        symbols = DEFAULT_FALLBACK_SYMBOLS;
       }
     }
     // Handle most active stocks
     else if (category === 'active') {
       try {
-        const screener = await yahooFinance.screener({
+        const screener = await withYahooRetry(() => yahooFinance.screener({
           scrIds: 'most_actives',
           count: 20
-        });
+        }));
         symbols = screener.quotes.map(q => q.symbol);
       } catch (err) {
-        console.error('Error fetching most active:', err);
-        symbols = ['AAPL', 'GOOGL', 'MSFT', 'TSLA', 'AMZN', 'NVDA', 'META', 'BRK-B', 'JPM', 'V'];
+        console.error(`Error fetching most active: ${err.message}`);
+        symbols = DEFAULT_FALLBACK_SYMBOLS;
       }
     }
     // Handle gainers
     else if (category === 'gainers') {
       try {
-        const screener = await yahooFinance.screener({
+        const screener = await withYahooRetry(() => yahooFinance.screener({
           scrIds: 'day_gainers',
           count: 20
-        });
+        }));
         symbols = screener.quotes.map(q => q.symbol);
       } catch (err) {
-        console.error('Error fetching gainers:', err);
-        symbols = ['AAPL', 'GOOGL', 'MSFT', 'TSLA', 'AMZN', 'NVDA', 'META', 'BRK-B', 'JPM', 'V'];
+        console.error(`Error fetching gainers: ${err.message}`);
+        symbols = DEFAULT_FALLBACK_SYMBOLS;
       }
     }
     // Handle losers
     else if (category === 'losers') {
       try {
-        const screener = await yahooFinance.screener({
+        const screener = await withYahooRetry(() => yahooFinance.screener({
           scrIds: 'day_losers',
           count: 20
-        });
+        }));
         symbols = screener.quotes.map(q => q.symbol);
       } catch (err) {
-        console.error('Error fetching losers:', err);
-        symbols = ['AAPL', 'GOOGL', 'MSFT', 'TSLA', 'AMZN', 'NVDA', 'META', 'BRK-B', 'JPM', 'V'];
+        console.error(`Error fetching losers: ${err.message}`);
+        symbols = DEFAULT_FALLBACK_SYMBOLS;
       }
     }
     else {
@@ -101,7 +179,7 @@ app.get('/api/stocks', async (req, res) => {
           break
         default:
           // Fallback to stocks
-          symbols = ['AAPL', 'GOOGL', 'MSFT', 'TSLA', 'AMZN', 'NVDA', 'META', 'BRK-B', 'JPM', 'V']
+          symbols = DEFAULT_FALLBACK_SYMBOLS
       }
     }
     
@@ -111,28 +189,19 @@ app.get('/api/stocks', async (req, res) => {
       return;
     }
     
-    // Fetch quotes for all symbols
-    const quotes = await Promise.all(
-      symbols.map(async (symbol) => {
-        try {
-          const quote = await yahooFinance.quote(symbol)
-          return {
-            symbol: quote.symbol,
-            name: quote.shortName || quote.longName || quote.symbol,
-            price: quote.regularMarketPrice || 0,
-            change: quote.regularMarketChange || 0,
-            changePercent: quote.regularMarketChangePercent || 0,
-            volume: quote.regularMarketVolume || 0
-          }
-        } catch (err) {
-          console.error(`Error fetching ${symbol}:`, err.message)
-          return null
-        }
-      })
-    )
-    
-    // Filter out failed requests
-    let stocks = quotes.filter(q => q !== null)
+    // Fetch quotes in small batches to avoid tripping Yahoo rate limits.
+    let stocks = await fetchQuotesInBatches(symbols)
+
+    if (stocks.length === 0) {
+      const cachedStocks = stockListCache.get(cacheKey);
+      if (cachedStocks?.length) {
+        stocks = cachedStocks;
+      } else {
+        stocks = toFallbackStocks((symbols.length ? symbols : DEFAULT_FALLBACK_SYMBOLS).slice(0, 20));
+      }
+    } else {
+      stockListCache.set(cacheKey, stocks);
+    }
 
     res.json(stocks)
   } catch (error) {
@@ -148,7 +217,7 @@ app.get('/api/stocks/:symbol', async (req, res) => {
   
   try {
     // Fetch detailed quote data
-    const quote = await yahooFinance.quote(symbol)
+    const quote = await withYahooRetry(() => yahooFinance.quote(symbol))
     
     // Adjust for weekends - if Saturday/Sunday, go back to Friday
     const endDate = new Date()
@@ -205,11 +274,11 @@ app.get('/api/stocks/:symbol', async (req, res) => {
     
     console.log(`Fetching ${symbol} - Range: ${range}, Interval: ${interval}, Days: ${daysDiff}`)
     
-    const historicalData = await yahooFinance.chart(symbol, {
+    const historicalData = await withYahooRetry(() => yahooFinance.chart(symbol, {
       period1: startDate,
       period2: endDate,
       interval: interval
-    })
+    }))
     
     console.log(`Received ${historicalData.quotes.length} data points`)
 
@@ -243,6 +312,31 @@ app.get('/api/stocks/:symbol', async (req, res) => {
       chartData: chartData
     })
   } catch (error) {
+    if (isRateLimitError(error)) {
+      res.json({
+        symbol,
+        name: symbol,
+        price: 0,
+        change: 0,
+        changePercent: 0,
+        volume: 0,
+        marketCap: 0,
+        pe: null,
+        eps: null,
+        high52Week: null,
+        low52Week: null,
+        dayHigh: null,
+        dayLow: null,
+        openPrice: null,
+        previousClose: null,
+        dividendYield: null,
+        chartData: [],
+        rateLimited: true,
+        message: 'Live Yahoo Finance data is temporarily rate-limited. Please retry shortly.'
+      })
+      return
+    }
+
     console.error('Error fetching stock details:', error)
     res.status(500).json({ error: 'Failed to fetch stock details', message: error.message })
   }
@@ -284,11 +378,11 @@ app.get('/api/stocks/:symbol/history', async (req, res) => {
         startDate.setMonth(endDate.getMonth() - 1)
     }
     
-    const historicalData = await yahooFinance.chart(symbol, {
+    const historicalData = await withYahooRetry(() => yahooFinance.chart(symbol, {
       period1: startDate,
       period2: endDate,
       interval: interval
-    })
+    }))
     
     const chartData = historicalData.quotes.map(q => ({
       time: q.date.toISOString().split('T')[0],
@@ -301,6 +395,11 @@ app.get('/api/stocks/:symbol/history', async (req, res) => {
     
     res.json(chartData)
   } catch (error) {
+    if (isRateLimitError(error)) {
+      res.json([])
+      return
+    }
+
     console.error('Error fetching historical data:', error)
     res.status(500).json({ error: 'Failed to fetch historical data', message: error.message })
   }
